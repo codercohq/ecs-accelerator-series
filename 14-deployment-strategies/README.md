@@ -1,10 +1,13 @@
-# CI/CD Part 4 - Production Deploys
+# CI/CD Part 4 - Production Deploys (Series Wrap-Up)
 
-Three topics that turn the pipeline from Episodes 11-13 into something you would actually run in production:
+Five topics that turn the pipeline from Episodes 11-13 into something you would actually run in production, plus a checklist to score your own ECS project against:
 
 1. **Deployment strategies** (rolling, blue/green, canary)
 2. **Observability via sidecar containers**
 3. **Infrastructure pipelines** (Terraform in CI/CD)
+4. **Auto-scaling** (target tracking, step scaling, scheduled)
+5. **Capacity providers** (Fargate vs Fargate Spot)
+6. **Production readiness checklist**
 
 ## The Journey So Far
 
@@ -309,7 +312,206 @@ Reference workflow: `examples/infra-pipeline/` (plan on PR, apply on merge).
 
 ---
 
-## Common Issues (across all three topics)
+# Part 4: Auto-scaling
+
+## Two layers
+
+ECS auto-scaling has two distinct layers and they're often confused:
+
+| Layer | What it scales | When you need it |
+|-------|----------------|------------------|
+| **Service auto-scaling** | The number of tasks in an ECS service | Almost always |
+| **Cluster auto-scaling** | The EC2 instances backing the cluster | Only on the EC2 launch type, never on Fargate |
+
+Fargate has no cluster layer to scale (AWS manages the underlying capacity). For most students on Fargate, **service auto-scaling is the only layer that matters**.
+
+## Three scaling policies
+
+| Policy | How it decides | Use it for |
+|--------|----------------|------------|
+| **Target tracking** | "Keep CPU at 60%" or "Keep RPS per task at 500" | 90% of services. The default. |
+| **Step scaling** | "If CPU > 80% for 2 min, add 2 tasks. If > 95%, add 5." | When you need granular control or non-linear response |
+| **Scheduled scaling** | "Scale to 20 tasks at 09:00 weekdays, back to 5 at 18:00" | Predictable traffic patterns (B2B working hours, batch windows) |
+
+Target tracking is what you reach for first. You set a metric and a target value. ECS adjusts the task count to hit it. No thresholds to tune, no step bands to design.
+
+## Common metrics to track
+
+| Metric | Source | Notes |
+|--------|--------|-------|
+| `ECSServiceAverageCPUUtilization` | Built-in | Easiest. Works for CPU-bound services. |
+| `ECSServiceAverageMemoryUtilization` | Built-in | Use when memory is the bottleneck (JVM apps, in-memory caches) |
+| `RequestCountPerTarget` (ALB) | Built-in | The right answer for web services. Scales on real traffic, not on what your container happens to be doing. |
+| Custom CloudWatch metric | You publish it | SQS queue depth for workers, in-flight job count, p99 latency. Use this when CPU/memory don't capture load. |
+
+> **Default for a typical web service:** target tracking on `RequestCountPerTarget` at ~500 RPS per task. CPU-based scaling lags behind real load. Scaling on RPS reacts to traffic itself.
+
+## Cooldowns and the scale-in/scale-out asymmetry
+
+Scale **out** fast and scale **in** slow. The cost of scaling out too late (dropped requests) is much higher than the cost of scaling in too late (extra Fargate minutes).
+
+| Direction | Default cooldown | Recommended |
+|-----------|------------------|-------------|
+| Scale out | 60 sec | 60 sec (keep it tight) |
+| Scale in | 300 sec | 600 sec or more |
+
+You set these on the scaling policy. The asymmetry stops your service from thrashing during traffic spikes that come in waves.
+
+## Gotchas
+
+- **Scaling does not survive a broken health check.** If new tasks fail to start, ECS keeps trying. Pair auto-scaling with the deployment circuit breaker.
+- **min_capacity matters.** Set it to your steady-state floor, not zero, unless you genuinely have idle periods. Cold-start from zero takes 60-90 seconds on Fargate.
+- **max_capacity protects your wallet.** A bad auto-scaling rule on a custom metric can scale you to 1000 tasks before anyone notices. Set a sensible ceiling.
+- **`ignore_changes = [desired_count]` on the ECS service.** Without this, the next `terraform apply` resets the count back to whatever Terraform thinks it should be, fighting auto-scaling.
+
+---
+
+# Part 5: Capacity Providers (Fargate vs Fargate Spot)
+
+## What they are
+
+A capacity provider is the abstraction over **where your tasks run**. On Fargate you have two:
+
+| Capacity provider | What it is | Cost | Reliability |
+|-------------------|------------|------|-------------|
+| **FARGATE** | Standard on-demand Fargate | Full price | Tasks run until you stop them |
+| **FARGATE_SPOT** | Spare AWS capacity at a discount | ~70% cheaper | Can be reclaimed with 2 min notice (SIGTERM) |
+
+You attach one or both to a cluster, then services pick a strategy across them.
+
+## Mixed strategy (the production pattern)
+
+You don't go all-Spot or all-Fargate. You mix them with a **base + weight** strategy.
+
+```
+Service: my-api (desired_count = 10)
+
+Strategy:
+  - capacity_provider: FARGATE       base = 2   weight = 1
+  - capacity_provider: FARGATE_SPOT  base = 0   weight = 4
+```
+
+What this means:
+
+- **Base = 2** tasks always run on FARGATE (your floor of guaranteed capacity)
+- The remaining 8 tasks split 1:4 across providers, so ~2 on FARGATE and ~6 on FARGATE_SPOT
+- If Spot capacity gets reclaimed, your base 2 keeps the service up while ECS replaces the Spot tasks
+
+For a 10-task service, you pay roughly 40% of the all-FARGATE cost while keeping a guaranteed minimum.
+
+## Spot interruption handling
+
+Your app must handle SIGTERM gracefully. AWS sends SIGTERM, waits up to **120 seconds** (the `stopTimeout` setting, max 120s on Fargate), then sends SIGKILL. Your app should:
+
+1. Stop accepting new connections
+2. Drain in-flight requests
+3. Close database connections cleanly
+4. Exit
+
+Most modern web frameworks handle SIGTERM out of the box (Express with `server.close()`, Go's `http.Server.Shutdown`, Spring Boot graceful shutdown). If you've ignored SIGTERM, you'll see dropped requests every time Spot reclaims a task.
+
+## When to use what
+
+| Workload | Strategy |
+|----------|----------|
+| Stateless web API with > 2 tasks | Mixed (base 2 FARGATE + Spot for the rest) |
+| Background workers (idempotent) | All FARGATE_SPOT (interruption-tolerant) |
+| Single-task services (cron, leader-elected) | All FARGATE (no Spot, can't survive interruption) |
+| Dev / staging | All FARGATE_SPOT (cheap, no SLA) |
+| Prod with strict SLA | All FARGATE or 80/20 base ratio |
+
+> **Cost note:** for a typical 10-task production API on small Fargate sizes, mixed strategy saves £200-£400 a month vs all-FARGATE. Bigger fleets, bigger savings. This is one of the highest-ROI changes you can make to an ECS account.
+
+## Gotchas
+
+- **Spot interruption rate varies by region and instance shape.** eu-west-1 is generally good. Some regions and CPU/memory combos see frequent interruptions. Check the Spot dashboard before committing.
+- **Capacity providers replace launch_type.** You cannot set both `launch_type = "FARGATE"` and a `capacity_provider_strategy` on the same service. Pick one.
+- **Mixing requires the cluster to have both providers attached.** Easy to forget on a fresh cluster.
+
+---
+
+# Production Readiness Checklist
+
+Use this against your ECS project before calling it done. Each box is a yes/no answer with a one-line "why this matters" so you can self-grade.
+
+## Containers and images
+
+- [ ] **Multi-stage Dockerfile** with a small final image (no build tools in the runtime layer)
+- [ ] **Non-root user** in the container (`USER appuser`)
+- [ ] **`.dockerignore`** excluding tests, secrets, `.git/`, `node_modules` etc.
+- [ ] **Image tagged with the git SHA** in the pipeline, not just `latest`
+- [ ] **Image scanned in the pipeline** (Grype) and on push to ECR (ECR scanning enabled)
+- [ ] **Base image pinned** to a specific version, not `:latest`
+
+## Networking and DNS
+
+- [ ] **ALB in public subnets, tasks in private subnets** with NAT for egress
+- [ ] **Security group on tasks only allows ALB SG** on the app port
+- [ ] **HTTPS listener on :443** with an ACM certificate
+- [ ] **HTTP :80 redirects to :443** (no plaintext traffic)
+- [ ] **Custom domain via Route53** alias record pointing at the ALB
+- [ ] **Health check path** matches what the app actually serves (`/health` returns 200)
+
+## Terraform / IaC
+
+- [ ] **All infra in Terraform**, no ClickOps left
+- [ ] **Remote state backend** (S3 + DynamoDB lock or S3 native lock), encrypted
+- [ ] **State backend bucket is versioned**
+- [ ] **`lifecycle.ignore_changes = [task_definition, desired_count]`** on the ECS service
+- [ ] **Modules used for repeated patterns** (don't copy-paste the same VPC config)
+
+## CI/CD
+
+- [ ] **OIDC** between GitHub Actions and AWS, no stored AWS keys
+- [ ] **Branch protection on `main`** requiring PR review and passing checks
+- [ ] **PR pipeline** builds and scans the image (no AWS access)
+- [ ] **Build pipeline** tags with git SHA and pushes to ECR
+- [ ] **Deploy pipeline** updates ECS service and waits for stability
+- [ ] **Pinned action versions** (SHAs or version tags, never `@main`)
+
+## Deployment strategy
+
+- [ ] **Deployment circuit breaker enabled** with `rollback = true`
+- [ ] **`minimumHealthyPercent` / `maximumPercent`** set deliberately (not defaults)
+- [ ] **`stopTimeout`** set to give your app time to drain (30-120 sec)
+- [ ] **Strategy chosen on purpose** (rolling, blue/green or canary) and documented
+
+## Observability
+
+- [ ] **Container logs flowing somewhere queryable** (CloudWatch Logs at minimum, FireLens to Datadog/Splunk for production)
+- [ ] **Container Insights enabled** on the cluster
+- [ ] **Structured logs** (JSON) with a request ID and the git SHA of the image
+- [ ] **Metrics for CPU, memory, RPS** visible on a dashboard
+- [ ] **Alarms** on 5xx rate, p99 latency and unhealthy host count, paging the right team
+
+## Scaling and cost
+
+- [ ] **Auto-scaling configured** with sensible min/max
+- [ ] **Capacity provider strategy** uses Fargate Spot for non-critical workloads
+- [ ] **Right-sized task CPU and memory** (not the default 0.25 vCPU / 512 MB if you don't need it)
+- [ ] **Idle environments scale to zero** (or near-zero) overnight
+
+## Security
+
+- [ ] **Secrets in Secrets Manager or SSM Parameter Store**, referenced from task definition
+- [ ] **Task execution role** has the minimum permissions needed
+- [ ] **Task role** (separate from execution role) for app-level AWS access, also least-privilege
+- [ ] **No `*` IAM permissions** anywhere in your Terraform
+
+## Operations
+
+- [ ] **Runbook documented** (where to look when it breaks, how to rollback, who to page)
+- [ ] **ECS Exec enabled** for debugging without rebuilding
+- [ ] **You can answer "what's running?"** by looking at the task definition revision and the image tag
+- [ ] **You've actually rolled back at least once** in dev to prove it works
+
+---
+
+If you can tick all of these against your ECS project, it's ready. If you can't, you know where to focus next.
+
+---
+
+## Common Issues
 
 **Blue/Green deploy succeeds but `terraform apply` reverts it on the next infra change**
 You forgot `lifecycle.ignore_changes = [load_balancer, task_definition]` on the ECS service. CodeDeploy mutates these on every deploy.
@@ -329,24 +531,38 @@ The PR ran against a different state file than main, or the OIDC role differs in
 **Drift detection alerts every night**
 Some resource is being mutated outside Terraform (often AWS auto-rotating something, or a sidecar tool). Either codify the mutation, add `lifecycle.ignore_changes` for that attribute, or fix the external mutation.
 
+**Auto-scaling resets to a fixed count after every `terraform apply`**
+Missing `lifecycle.ignore_changes = [desired_count]` on the ECS service. Terraform fights the autoscaler.
+
+**Spot tasks die mid-request and users see 502s**
+Your app isn't handling SIGTERM. Add graceful shutdown logic and increase `stopTimeout` to 120 sec on the task definition.
+
 ---
 
 ## Key Takeaways
 
 1. **Default to rolling deploys with the circuit breaker enabled.** It is the right answer for most ECS services.
-2. **Blue/Green is two target groups and a listener swap.** Everything else is plumbing. Use it when you need instant rollback or smoke testing on real infra.
+2. **Blue/Green is two target groups and a listener swap.** Everything else is plumbing.
 3. **Canary = blue/green with traffic stepping.** Useless without CloudWatch alarms gating the second step.
-4. **Sidecars decouple observability from app code.** FireLens for logs, ADOT for metrics and traces. Pay the per-task overhead, get language-agnostic instrumentation.
-5. **Split your app pipeline from your infra pipeline.** Different cadence, different reviewers, different IAM blast radius.
-6. **Plan on PR, apply on merge.** Two OIDC roles, one read-only, one write. Branch protection on main. Schedule a nightly drift plan.
+4. **Sidecars decouple observability from app code.** FireLens for logs, ADOT for metrics and traces.
+5. **Split app pipeline from infra pipeline.** Plan on PR, apply on merge, two OIDC roles, drift detection on a schedule.
+6. **Auto-scale on RPS, not CPU**, for web services. Scale out fast, scale in slow.
+7. **Mix Fargate and Fargate Spot** with a base + weight strategy. ~40% of full-Fargate cost for most production workloads.
+8. **Run the production checklist against your project.** If you can tick every box, you're ready.
 
 ---
 
-## What's Coming Next
+## You've Finished the Series
 
-- ECS auto-scaling (target tracking, step scaling, scheduled)
-- Capacity providers (Fargate vs Fargate Spot)
-- Service-to-service networking (Service Connect)
+If you started at Episode 1, you have:
+
+- Built and containerised an app from scratch
+- Pushed it to ECR with proper image hygiene
+- Deployed it to ECS via ClickOps and rebuilt the same thing in Terraform
+- Wired up CI/CD with OIDC, image scanning, multi-environment deploys, self-hosted runners and reusable workflows
+- Picked the right deployment strategy and added observability, infra pipelines, auto-scaling and cost controls
+
+That is a complete, modern, production-grade ECS pipeline. Use it as the basis for your project, your portfolio and the answer to "describe a system you've built" in interviews.
 
 ---
 

@@ -16,3 +16,4 @@ The aim is to cover core portions of the ECS projects hence the name "ECS Accele
 - [EP 11: CI/CD Part 1](11-cicd-1/README.md)
 - [EP 12: CI/CD Part 2 - Hands-On](12-cicd-hands-on/README.md)
 - [EP 13: CI/CD Part 3 - Self-Hosted Runners, Secrets & Multi-Env Deployments](13-cicd-3/README.md)
+- [EP 14: CI/CD Part 4 - ECS Deployment Strategies](14-deployment-strategies/README.md)

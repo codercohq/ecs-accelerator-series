@@ -148,7 +148,7 @@ You can also define custom configs (any percentage, any wait window).
 | Public service, want instant rollback | Blue/Green AllAtOnce |
 | Public service, want gradual exposure | Linear or Canary |
 | High-risk change with good metrics | Canary + CloudWatch alarms |
-| Single-task service (cron, leader-elected, batch runner with `desired_count = 1`) | Stop-and-replace (set `min/max = 0/100`, accept brief downtime). Rolling can't really roll one task. Blue/Green works but is overkill for a single instance. |
+| Single-task service (cron, leader-elected, batch runner with `desired_count = 1`) | Stop-and-replace (set `minimumHealthyPercent = 0`, `maximumPercent = 100`, accept brief downtime). Rolling can't really roll one task. Blue/Green works but is overkill for a single instance. |
 | Heavy schema migration | None of these solve it. Decouple migration from deploy (expand-contract, see below). |
 
 **Default to rolling. Reach for blue/green when you need instant rollback. Reach for canary when you have alarms AND a real risk to validate.** Don't pick the fanciest one because it's fancy.
@@ -522,7 +522,7 @@ Use this against your ECS project before calling it done. Each box is a yes/no a
 - [ ] **Auto-scaling configured** with sensible min/max
 - [ ] **Capacity provider strategy** uses Fargate Spot for non-critical workloads
 - [ ] **Right-sized task CPU and memory** (not the default 0.25 vCPU / 512 MB if you don't need it)
-- [ ] **Idle environments scale to zero** (or near-zero) overnight
+- [ ] **Idle environments scale to zero** (or near-zero) overnight (dev / staging only - prod web services should keep `min_capacity` at your steady-state floor since cold-start from zero on Fargate is 60-90 seconds)
 
 ## Security
 

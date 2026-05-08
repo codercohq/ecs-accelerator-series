@@ -148,9 +148,12 @@ You can also define custom configs (any percentage, any wait window).
 | Public service, want instant rollback | Blue/Green AllAtOnce |
 | Public service, want gradual exposure | Linear or Canary |
 | High-risk change with good metrics | Canary + CloudWatch alarms |
-| Heavy schema migration | None of these solve it. Decouple migration from deploy (expand-contract). |
+| Single-task service (cron, leader-elected, batch runner with `desired_count = 1`) | Stop-and-replace (set `min/max = 0/100`, accept brief downtime). Rolling can't really roll one task. Blue/Green works but is overkill for a single instance. |
+| Heavy schema migration | None of these solve it. Decouple migration from deploy (expand-contract, see below). |
 
 **Default to rolling. Reach for blue/green when you need instant rollback. Reach for canary when you have alarms AND a real risk to validate.** Don't pick the fanciest one because it's fancy.
+
+> **What is expand-contract?** A migration pattern that lets you change a database schema without breaking the running app. Three steps: **(1) Expand** - add the new column/table alongside the old one, deploy code that writes to both. **(2) Migrate** - backfill data into the new shape. **(3) Contract** - deploy code that only reads from the new shape, then drop the old. The point is no single deploy ever has v1 and v2 disagreeing about the schema. Required for any deploy strategy because none of them serialise app and DB changes.
 
 ---
 
@@ -162,13 +165,13 @@ An ECS task is one or more containers running together on the same Fargate envir
 
 ```
 ECS Task (Fargate)
-┌──────────────────────────────────────────────┐
-│  app container         (your code)           │
-│  ─────────────                                │
-│  log-router sidecar    (FireLens / Fluent Bit)│
-│  metrics sidecar       (ADOT collector)       │
-│  proxy sidecar         (Envoy / App Mesh)     │
-└──────────────────────────────────────────────┘
+┌────────────────────────────────────────────────┐
+│  app container         (your code)             │
+│  ─────────────                                  │
+│  log-router sidecar    (FireLens / Fluent Bit) │
+│  metrics sidecar       (ADOT collector)        │
+│  proxy sidecar         (Envoy / App Mesh)      │
+└────────────────────────────────────────────────┘
 ```
 
 All sidecars share the task's localhost. Your app talks to `127.0.0.1:4317` for OTLP, `127.0.0.1:24224` for Fluent Bit and so on. No service discovery, no network hop.
@@ -274,11 +277,11 @@ Scheduled (nightly)
   └─► alert if non-zero diff
 ```
 
+The plan-on-PR step is the most useful one. Reviewers see exactly what will change in AWS before approving the merge. No surprises.
+
 > **What are tfsec and checkov?** Static analysis scanners for Terraform. They read your `.tf` files and flag insecure config (public S3 buckets, security groups open to the internet, missing encryption, IAM wildcards). Same idea as Grype on Docker images, applied to infrastructure code.
 >
 > **What is drift?** When the live AWS environment diverges from what Terraform thinks it should be. Usually because someone made a change in the AWS console outside Terraform. Drift detection = a scheduled `terraform plan` that alerts when there's a non-zero diff between code and reality.
-
-The plan-on-PR step is the most useful one. Reviewers see exactly what will change in AWS before approving the merge. No surprises.
 
 ## OIDC roles for infra
 
@@ -351,6 +354,8 @@ Fargate has no cluster layer to scale (AWS manages the underlying capacity). For
 
 Target tracking is what you reach for first. You set a metric and a target value. ECS adjusts the task count to hit it. No thresholds to tune, no step bands to design.
 
+> **You need TWO Terraform resources** to set this up: an `aws_appautoscaling_target` (registers the ECS service as a scalable target with min/max bounds) AND an `aws_appautoscaling_policy` (the actual rule, e.g. target tracking on RPS). Wire up only one and nothing scales. The target without the policy is "nothing watching", the policy without the target is "nothing to act on".
+
 ## Common metrics to track
 
 | Metric | Source | Notes |
@@ -400,11 +405,20 @@ You attach one or both to a cluster, then services pick a strategy across them.
 You don't go all-Spot or all-Fargate. You mix them with a **base + weight** strategy.
 
 ```
-Service: my-api (desired_count = 10)
+Service: my-api  (desired_count = 10)
 
 Strategy:
   - capacity_provider: FARGATE       base = 2   weight = 1
   - capacity_provider: FARGATE_SPOT  base = 0   weight = 4
+
+How ECS distributes the 10 tasks:
+
+   FARGATE         ████  (2 base + ~2 from weight = ~4 tasks)
+   FARGATE_SPOT    ██████  (~6 tasks from weight, 1:4 ratio)
+
+   ─────────────────────────────────────────────
+   Cost:  ~40% of all-FARGATE
+   Floor: 2 tasks guaranteed even if all Spot is reclaimed
 ```
 
 What this means:
@@ -444,6 +458,7 @@ Most modern web frameworks handle SIGTERM out of the box (Express with `server.c
 
 - **Spot interruption rate varies by region and instance shape.** eu-west-1 is generally good. Some regions and CPU/memory combos see frequent interruptions. Check the Spot dashboard before committing.
 - **Capacity providers replace launch_type.** You cannot set both `launch_type = "FARGATE"` and a `capacity_provider_strategy` on the same service. Pick one.
+- **Switching an existing service from `launch_type` to capacity providers requires service recreation.** Terraform will plan a destroy + create. That means downtime unless you build a green service alongside and migrate traffic. Plan it like a migration, not a config change.
 - **Mixing requires the cluster to have both providers attached.** Easy to forget on a fresh cluster.
 
 ---
@@ -523,6 +538,15 @@ Use this against your ECS project before calling it done. Each box is a yes/no a
 - [ ] **You can answer "what's running?"** by looking at the task definition revision and the image tag
 - [ ] **You've actually rolled back at least once** in dev to prove it works
 
+## Disaster recovery
+
+- [ ] **Terraform state backend is versioned** (S3 versioning on) so you can recover from a bad apply
+- [ ] **RDS / data store has automated backups enabled** with a sensible retention window (7+ days)
+- [ ] **You know your RTO and RPO targets** (how quickly you must recover, how much data loss is tolerable)
+- [ ] **You've tested restoring from backup at least once** in a non-prod environment
+- [ ] **Critical secrets are documented** somewhere recoverable (not just in Secrets Manager in the broken account)
+- [ ] **You've thought about region failure** even if you've decided not to handle it (most projects defer multi-region intentionally, that's fine, just be deliberate about it)
+
 ---
 
 If you can tick all of these against your ECS project, it's ready. If you can't, you know where to focus next.
@@ -568,7 +592,7 @@ Your app isn't handling SIGTERM. Add graceful shutdown logic and increase `stopT
 4. **Sidecars decouple observability from app code.** FireLens for logs, ADOT for metrics and traces.
 5. **Split app pipeline from infra pipeline.** Plan on PR, apply on merge, two OIDC roles, drift detection on a schedule.
 6. **Auto-scale on RPS, not CPU**, for web services. Scale out fast, scale in slow.
-7. **Mix Fargate and Fargate Spot** with a base + weight strategy. ~40% of full-Fargate cost for most production workloads.
+7. **Mix Fargate and Fargate Spot** with a base + weight strategy for stateless or interruption-tolerant workloads. ~40% of full-Fargate cost. Single-task or strict-SLA services stay on FARGATE.
 8. **Run the production checklist against your project.** If you can tick every box, you're ready.
 
 ---
@@ -583,16 +607,31 @@ If you started at Episode 1, you have:
 - Wired up CI/CD with OIDC, image scanning, multi-environment deploys, self-hosted runners and reusable workflows
 - Picked the right deployment strategy and added observability, infra pipelines, auto-scaling and cost controls
 
-That is a complete, modern, production-grade ECS pipeline. Use it as the basis for your project, your portfolio and the answer to "describe a system you've built" in interviews.
+That is a complete, modern, production-grade ECS pipeline. Use it as the basis for your project and your portfolio. When someone asks you to "describe a system you've built", you have one.
 
 ---
 
 ## Resources
 
+**Deployment**
 - [ECS Deployment Types](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/deployment-types.html)
 - [CodeDeploy for ECS](https://docs.aws.amazon.com/codedeploy/latest/userguide/deployment-steps-ecs.html)
+- [CodeDeploy AppSpec for ECS](https://docs.aws.amazon.com/codedeploy/latest/userguide/reference-appspec-file-structure.html)
+- [Deployment Circuit Breaker](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/deployment-circuit-breaker.html)
+
+**Observability**
 - [FireLens for Amazon ECS](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/using_firelens.html)
+- [Fluent Bit for AWS](https://github.com/aws/aws-for-fluent-bit)
 - [AWS Distro for OpenTelemetry (ADOT)](https://aws-otel.github.io/)
+- [ECS Container Insights](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/Container-Insights-setup-ECS.html)
+
+**Infra pipelines**
 - [Atlantis](https://www.runatlantis.io/)
 - [tfsec](https://github.com/aquasecurity/tfsec)
+- [Checkov](https://www.checkov.io/)
 - [Terraform S3 backend with locking](https://developer.hashicorp.com/terraform/language/backend/s3)
+
+**Auto-scaling and capacity**
+- [ECS Service Auto Scaling](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-auto-scaling.html)
+- [ECS Capacity Providers](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/cluster-capacity-providers.html)
+- [Fargate Spot Pricing](https://aws.amazon.com/fargate/pricing/)

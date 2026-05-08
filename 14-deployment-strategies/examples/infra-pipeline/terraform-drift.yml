@@ -1,0 +1,56 @@
+# Nightly drift detection. Runs terraform plan and alerts if the diff is non-zero.
+# Does NOT auto-apply. A human decides whether to revert or codify.
+
+name: Terraform Drift Detection
+
+on:
+  schedule:
+    - cron: '0 3 * * *'  # daily at 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-west-1
+  TF_VERSION: 1.9.0
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform/
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (read-only role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/infra-plan
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: terraform init
+
+      - name: terraform plan (detect drift)
+        id: plan
+        run: terraform plan -detailed-exitcode -no-color -out=tfplan
+        continue-on-error: true
+
+      # detailed-exitcode: 0 = no diff, 1 = error, 2 = diff exists
+      - name: Alert on drift
+        if: steps.plan.outputs.exitcode == '2'
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "Terraform drift detected. Live AWS state has diverged from main. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

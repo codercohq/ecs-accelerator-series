@@ -1,0 +1,61 @@
+{
+  "_comment": "ECS task definition with a FireLens (Fluent Bit) sidecar that ships container logs to Datadog. The app container uses logDriver: awsfirelens which routes its stdout/stderr through the sidecar.",
+
+  "family": "app-with-firelens",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::123456789012:role/ecsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::123456789012:role/app-task-role",
+
+  "containerDefinitions": [
+    {
+      "name": "app",
+      "image": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/my-app:abc123",
+      "essential": true,
+      "portMappings": [
+        { "containerPort": 8080, "protocol": "tcp" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awsfirelens",
+        "options": {
+          "Name": "datadog",
+          "Host": "http-intake.logs.datadoghq.eu",
+          "TLS": "on",
+          "dd_service": "my-app",
+          "dd_source": "nodejs",
+          "provider": "ecs"
+        },
+        "secretOptions": [
+          {
+            "name": "apikey",
+            "valueFrom": "arn:aws:secretsmanager:eu-west-1:123456789012:secret:datadog/api-key"
+          }
+        ]
+      },
+      "dependsOn": [
+        { "containerName": "log-router", "condition": "START" }
+      ]
+    },
+    {
+      "name": "log-router",
+      "image": "amazon/aws-for-fluent-bit:stable",
+      "essential": true,
+      "firelensConfiguration": {
+        "type": "fluentbit",
+        "options": {
+          "enable-ecs-log-metadata": "true"
+        }
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/firelens-router",
+          "awslogs-region": "eu-west-1",
+          "awslogs-stream-prefix": "firelens"
+        }
+      }
+    }
+  ]
+}

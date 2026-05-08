@@ -1,0 +1,59 @@
+# Apply-on-merge pipeline. Write AWS role. Only runs after PR is merged to main.
+# Branch protection on main + this workflow = no apply without a reviewed PR.
+
+name: Terraform Apply
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: terraform-apply  # serialise applies, never run two at once
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-1
+  TF_VERSION: 1.9.0
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    environment: production  # GitHub Environment for required reviewers / secrets
+    defaults:
+      run:
+        working-directory: terraform/
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (write role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/infra-apply
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: terraform init
+
+      - name: terraform apply
+        run: terraform apply -auto-approve
+
+      - name: Notify Slack on failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "Terraform apply failed on main: ${{ github.event.head_commit.url }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

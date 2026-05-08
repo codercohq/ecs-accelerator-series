@@ -1,13 +1,13 @@
 # CI/CD Part 4 - Production Deploys (Series Wrap-Up)
 
-Five topics that turn the pipeline from Episodes 11-13 into something you would actually run in production, plus a checklist to score your own ECS project against:
+Six things that turn the pipeline from Episodes 11-13 into something you would actually run in production:
 
 1. **Deployment strategies** (rolling, blue/green, canary)
 2. **Observability via sidecar containers**
 3. **Infrastructure pipelines** (Terraform in CI/CD)
 4. **Auto-scaling** (target tracking, step scaling, scheduled)
 5. **Capacity providers** (Fargate vs Fargate Spot)
-6. **Production readiness checklist**
+6. **Production readiness checklist** to score your own ECS project against
 
 ## The Journey So Far
 
@@ -61,9 +61,7 @@ Two settings control the overlap:
 
 > **Default for production web services: `100 / 200`.** Zero downtime, double cost for a few minutes. Always pair with the deployment circuit breaker so a broken task definition rolls back automatically instead of dragging the service down.
 
-### What is the deployment circuit breaker?
-
-A built-in ECS feature that watches new task health during a deploy. If new tasks repeatedly fail to start or fail their ALB health checks, ECS stops the deploy. With `rollback = true` it then reverts the service to the last working task definition automatically. No human in the loop, no pipeline timeout, no slowly-draining old tasks while broken new ones crash-loop. Off by default. Turn it on for every rolling-update service.
+> **What is the deployment circuit breaker?** A built-in ECS feature that watches new task health during a deploy. If new tasks repeatedly fail to start or fail their ALB health checks, ECS stops the deploy. With `rollback = true` it reverts the service to the last working task definition automatically. No human in the loop, no pipeline timeout, no slowly-draining old tasks while broken new ones crash-loop. Off by default. Turn it on for every rolling-update service.
 
 **When to use rolling:** stateless web services, workers, internal tools. This is the default. Reach past it only when you have a concrete reason. Reference Terraform: `examples/rolling/main.tf`.
 
@@ -209,13 +207,15 @@ Reference task definition: `examples/observability/task-definition.json`.
 
 > **Cost note:** an ADOT collector sidecar typically adds ~128 MB memory and a small slice of vCPU per task. On a fleet of 100 Fargate tasks that's a few extra dollars per day. Worth it for the observability win, but budget for it.
 
+> **Don't forget the task budget.** On Fargate the task's total CPU and memory must fit your app PLUS every sidecar. If your app needs 1 vCPU / 2 GB and you add a 0.25 vCPU / 256 MB sidecar, the task definition needs 1.25 vCPU / 2.25 GB. Forget this and the task fails to start with a CPU/memory error.
+
 ## When to skip sidecars
 
 - Your app already pushes metrics directly (e.g. Prometheus client, Datadog SDK) and you only need log shipping
 - You're on EC2 launch type with a CloudWatch agent on the host (sidecar duplicates work)
 - You have one or two tasks total (overhead per-task isn't worth it)
 
-For most production services on Fargate, sidecars are the right answer.
+Otherwise, sidecars are the right answer for most production Fargate services.
 
 ---
 
@@ -475,7 +475,7 @@ Use this against your ECS project before calling it done. Each box is a yes/no a
 - [ ] **All infra in Terraform**, no ClickOps left
 - [ ] **Remote state backend** (S3 + DynamoDB lock or S3 native lock), encrypted
 - [ ] **State backend bucket is versioned**
-- [ ] **`lifecycle.ignore_changes = [task_definition, desired_count]`** on the ECS service
+- [ ] **`lifecycle.ignore_changes = [task_definition, desired_count]`** on the ECS service (add `load_balancer` too if you're using Blue/Green)
 - [ ] **Modules used for repeated patterns** (don't copy-paste the same VPC config)
 
 ## CI/CD
@@ -530,6 +530,9 @@ If you can tick all of these against your ECS project, it's ready. If you can't,
 ---
 
 ## Common Issues
+
+**ALB target group keeps marking new tasks unhealthy and ECS keeps killing them**
+The #1 deploy issue in this series project. Your app takes longer to start than the health check tolerates. Increase the target group's `interval`, raise `healthy_threshold` and most importantly raise `health_check_grace_period_seconds` on the ECS service. The grace period tells ECS "ignore health checks for the first N seconds after task start". 60-120 sec is normal for JVM apps and slow-booting frameworks.
 
 **Blue/Green deploy succeeds but `terraform apply` reverts it on the next infra change**
 You forgot `lifecycle.ignore_changes = [load_balancer, task_definition]` on the ECS service. CodeDeploy mutates these on every deploy.

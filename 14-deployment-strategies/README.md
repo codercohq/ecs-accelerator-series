@@ -683,24 +683,6 @@ You forgot to set `termination_wait_time_in_minutes` to something sensible. Defa
 
 ---
 
-## File Structure
-
-```
-14-deployment-strategies/
-├── README.md                          <- You are here
-└── examples/
-    ├── rolling/
-    │   └── main.tf                    <- Rolling update service
-    ├── bluegreen/
-    │   ├── main.tf                    <- Blue/Green with CodeDeploy
-    │   ├── appspec.yaml               <- CodeDeploy appspec for ECS
-    │   └── deploy.yml                 <- GitHub Actions workflow snippet
-    └── canary/
-        └── main.tf                    <- Canary deployment config + alarm
-```
-
----
-
 ## Resources
 
 - [ECS Deployment Types](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/deployment-types.html)

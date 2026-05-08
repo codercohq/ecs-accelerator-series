@@ -61,9 +61,17 @@ Two settings control the overlap:
 
 > **Default for production web services: `100 / 200`.** Zero downtime, double cost for a few minutes. Always pair with the deployment circuit breaker so a broken task definition rolls back automatically instead of dragging the service down.
 
-**When to use:** stateless web services, workers, internal tools. This is the default. Reach past it only when you have a concrete reason. Reference Terraform: `examples/rolling/main.tf`.
+### What is the deployment circuit breaker?
+
+A built-in ECS feature that watches new task health during a deploy. If new tasks repeatedly fail to start or fail their ALB health checks, ECS stops the deploy. With `rollback = true` it then reverts the service to the last working task definition automatically. No human in the loop, no pipeline timeout, no slowly-draining old tasks while broken new ones crash-loop. Off by default. Turn it on for every rolling-update service.
+
+**When to use rolling:** stateless web services, workers, internal tools. This is the default. Reach past it only when you have a concrete reason. Reference Terraform: `examples/rolling/main.tf`.
 
 ## Blue/Green with CodeDeploy
+
+> **What is CodeDeploy?** A separate AWS service that orchestrates deployments. For ECS it talks to your cluster, stands up the new tasks, swaps ALB traffic and terminates the old tasks. You don't write any of that logic yourself, you point CodeDeploy at the resources and it drives the deploy.
+>
+> **What is a target group?** An ALB construct that holds a list of backends (in our case, ECS tasks) and the rules for health-checking them. The ALB listener forwards traffic to a target group. Blue/Green needs two target groups so you can keep the old version in one while the new version warms up in the other.
 
 Blue/Green stands up a complete second copy of your service alongside the running one. CodeDeploy then cuts traffic over by **swapping which target group the ALB listener forwards to**.
 
@@ -102,6 +110,8 @@ CodeDeploy fires Lambda functions at specific points in the deploy. **If any hoo
 | `AfterAllowTraffic` | Prod traffic on GREEN | Synthetic monitoring, alerting |
 
 > **Biggest gotcha:** on the ECS service resource, set `lifecycle.ignore_changes = [task_definition, load_balancer, desired_count]`. CodeDeploy mutates the load balancer block on every deploy. Without this, the next `terraform apply` reverts your last deployment.
+
+> **What is the appspec file?** A YAML file CodeDeploy reads at deploy time. It tells CodeDeploy which task definition to deploy, which container and port to route traffic to, and which Lambdas to fire as hooks. The pipeline injects the new task definition ARN into it before submitting the deployment.
 
 **When to use:** public services where you need instant rollback, deploys where you want to smoke-test on real prod-shaped infra before flipping users. Reference Terraform: `examples/bluegreen/main.tf` + `appspec.yaml`.
 
@@ -264,6 +274,10 @@ Scheduled (nightly)
   └─► alert if non-zero diff
 ```
 
+> **What are tfsec and checkov?** Static analysis scanners for Terraform. They read your `.tf` files and flag insecure config (public S3 buckets, security groups open to the internet, missing encryption, IAM wildcards). Same idea as Grype on Docker images, applied to infrastructure code.
+>
+> **What is drift?** When the live AWS environment diverges from what Terraform thinks it should be. Usually because someone made a change in the AWS console outside Terraform. Drift detection = a scheduled `terraform plan` that alerts when there's a non-zero diff between code and reality.
+
 The plan-on-PR step is the most useful one. Reviewers see exactly what will change in AWS before approving the merge. No surprises.
 
 ## OIDC roles for infra
@@ -333,6 +347,8 @@ Fargate has no cluster layer to scale (AWS manages the underlying capacity). For
 | **Step scaling** | "If CPU > 80% for 2 min, add 2 tasks. If > 95%, add 5." | When you need granular control or non-linear response |
 | **Scheduled scaling** | "Scale to 20 tasks at 09:00 weekdays, back to 5 at 18:00" | Predictable traffic patterns (B2B working hours, batch windows) |
 
+> **What is target tracking?** You give AWS a metric (CPU, RPS etc.) and a target value. AWS creates the CloudWatch alarms and scaling rules behind the scenes to keep the metric at that target. You don't define thresholds or step bands yourself. It is the lazy / correct way to do most auto-scaling.
+
 Target tracking is what you reach for first. You set a metric and a target value. ECS adjusts the task count to hit it. No thresholds to tune, no step bands to design.
 
 ## Common metrics to track
@@ -400,6 +416,8 @@ What this means:
 For a 10-task service, you pay roughly 40% of the all-FARGATE cost while keeping a guaranteed minimum.
 
 ## Spot interruption handling
+
+> **What is SIGTERM?** A Unix signal that politely asks a process to shut down. Most languages and frameworks let you intercept it (`signal.SIGTERM` in Go/Python, `process.on('SIGTERM')` in Node, etc.). **SIGKILL** is the same idea but ungraceful: the OS terminates the process immediately, no chance to clean up.
 
 Your app must handle SIGTERM gracefully. AWS sends SIGTERM, waits up to **120 seconds** (the `stopTimeout` setting, max 120s on Fargate), then sends SIGKILL. Your app should:
 
@@ -479,7 +497,7 @@ Use this against your ECS project before calling it done. Each box is a yes/no a
 ## Observability
 
 - [ ] **Container logs flowing somewhere queryable** (CloudWatch Logs at minimum, FireLens to Datadog/Splunk for production)
-- [ ] **Container Insights enabled** on the cluster
+- [ ] **Container Insights enabled** on the cluster (CloudWatch feature that collects per-task CPU, memory, network and disk metrics out of the box, no agent to install)
 - [ ] **Structured logs** (JSON) with a request ID and the git SHA of the image
 - [ ] **Metrics for CPU, memory, RPS** visible on a dashboard
 - [ ] **Alarms** on 5xx rate, p99 latency and unhealthy host count, paging the right team

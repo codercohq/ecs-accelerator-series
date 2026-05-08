@@ -552,7 +552,7 @@ Your app isn't handling SIGTERM. Add graceful shutdown logic and increase `stopT
 
 ---
 
-## You've Finished the Series
+## We've Finished the Series
 
 If you started at Episode 1, you have:
 

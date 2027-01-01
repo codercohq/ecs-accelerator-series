@@ -46,8 +46,8 @@ docker --version
 
 Clone this repo:
 ```
-git clone https://github.com/CoderCo-Learning/ecs-accelerator-containers
-cd ecs-accelerator-containers
+git clone https://github.com/codercohq/ecs-accelerator-series
+cd ecs-accelerator-series/01-container-from-scratch
 ```
 
 Use the Makefile to build ANY example:

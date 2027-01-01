@@ -201,7 +201,7 @@ GitHub gives you a registration token:
 
 ```bash
 ./config.sh \
-  --url https://github.com/CoderCo-Learning/ecs-accelerator-series \
+  --url https://github.com/codercohq/ecs-accelerator-series \
   --token YOUR_REGISTRATION_TOKEN \
   --name "ec2-runner-1" \
   --labels "self-hosted,linux,x64,ecs-deploy" \
@@ -350,7 +350,7 @@ The gold standard for self-hosted runner security. An ephemeral runner handles e
 
 ```bash
 ./config.sh \
-  --url https://github.com/CoderCo-Learning/ecs-accelerator-series \
+  --url https://github.com/codercohq/ecs-accelerator-series \
   --token YOUR_TOKEN \
   --ephemeral
 ```
